@@ -1,107 +1,3 @@
-# Study Buddy: builds the signed APK and AAB for the portal (admin menu > Study Buddy > Build).
-# A normal push makes a test APK you can download from the Actions run.
-name: Study Buddy release
-
-on:
-  push:
-  workflow_dispatch:
-    inputs:
-      build_id:      { description: "Build id from the portal", required: true }
-      app_name:      { description: "App name", required: true, default: "Study Buddy" }
-      version_name:  { description: "Version name", required: true, default: "1.0" }
-      version_code:  { description: "Version code", required: true, default: "100" }
-      release_notes: { description: "What is new", required: false, default: "" }
-      icon_url:      { description: "Link to the icon (PNG)", required: false, default: "" }
-      icon_bg:       { description: "Icon background colour", required: false, default: "#6C4CF1" }
-      config_json:   { description: "App settings (content address)", required: false, default: "" }
-
-run-name: Study Buddy ${{ inputs.version_name || github.sha }}
-
-permissions:
-  contents: write
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-
-      # Works with the project folders in the repo, or with the project zip uploaded as the only zip.
-      - name: Unpack the project
-        run: |
-          if [ ! -d app ]; then
-            unzip -q -o ./*.zip -d _unzipped
-            root=$(dirname "$(find _unzipped -name settings.gradle.kts | head -n 1)")
-            cp -r "$root"/. .
-          fi
-          test -d app || { echo "::error::No app folder and no project zip in this repo."; exit 1; }
-
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: 17 }
-
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: "8.11.1" }
-
-      - name: Add the lessons, photos and icon from the portal
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          CONFIG_JSON: ${{ inputs.config_json }}
-          ICON_URL: ${{ inputs.icon_url }}
-          ICON_BG: ${{ inputs.icon_bg }}
-        run: |
-          python3 - <<'PY'
-          import json, os, re, urllib.request
-          main = 'app/src/main'
-
-          def get(url, limit=8_000_000):
-              req = urllib.request.Request(url, headers={'User-Agent': 'study-buddy-build'})
-              with urllib.request.urlopen(req, timeout=40) as r:
-                  return r.read(limit)
-
-          cfg = json.loads(os.environ.get('CONFIG_JSON') or '{}')
-          url = cfg.get('content_url', '')
-          with open(f'{main}/assets/config.json', 'w') as f:
-              json.dump({'content_url': url}, f)
-
-          if url:
-              try:
-                  raw = get(url)
-                  content = json.loads(raw)
-                  assert content['classes'] and content['lessons']
-                  with open(f'{main}/assets/content.json', 'wb') as f:
-                      f.write(raw)
-                  text = raw.decode()
-                  os.makedirs(f'{main}/assets/img', exist_ok=True)
-                  names = sorted(set(re.findall(r'"image":"([0-9a-f]{16}\.jpg)"', text)))
-                  for name in names:
-                      try:
-                          with open(f'{main}/assets/img/{name}', 'wb') as f:
-                              f.write(get(content['image_base'] + name))
-                      except Exception as e:
-                          os.remove(f'{main}/assets/img/{name}')
-                          print(f'::warning::Could not get photo {name}: {e}')
-                  print(f'Lessons: {len(content["lessons"])}, photos: {len(names)}')
-              except Exception as e:
-                  print(f'::warning::Could not read the lessons from the portal ({e}). The app starts with the built-in lessons and updates itself later.')
-
-          bg = os.environ.get('ICON_BG', '')
-          if re.fullmatch(r'#[0-9A-Fa-f]{6}', bg):
-              with open(f'{main}/res/values/colors.xml', 'w') as f:
-                  f.write(f'<resources>\n    <color name="icon_bg">{bg}</color>\n</resources>\n')
-
-          icon = os.environ.get('ICON_URL', '')
-          if icon:
-              png = get(icon)
-              assert png[:8] == b'\x89PNG\r\n\x1a\n', 'The icon from the portal is not a PNG'
-              os.makedirs(f'{main}/res/drawable-nodpi', exist_ok=True)
-              with open(f'{main}/res/drawable-nodpi/ic_custom.png', 'wb') as f:
-                  f.write(png)
-              with open(f'{main}/res/drawable/ic_fg.xml', 'w') as f:
-                  f.write('<inset xmlns:android="http://schemas.android.com/apk/res/android" '
-                          'android:drawable="@drawable/ic_custom" android:inset="18%" />\n')
-          PY
-
       - name: Get the signing key
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -112,52 +8,42 @@ jobs:
         run: |
           for v in KEYSTORE_B64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
             if [ -z "${!v}" ]; then
-              echo "::error::Add the secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD to this repo."
+              echo "::error::Add the secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD to this repo."
               exit 1
             fi
           done
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
 
-      - name: Build signed APK and AAB
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          APP_NAME: ${{ inputs.app_name }}
-          VERSION_NAME: ${{ inputs.version_name }}
-          VERSION_CODE: ${{ inputs.version_code }}
-          KEYSTORE_FILE: ${{ runner.temp }}/release.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          set -o pipefail
-          gradle assembleRelease bundleRelease --stacktrace 2>&1 | tee build.log
+          # Check the key now, and say which secret is wrong.
+          cat > "$RUNNER_TEMP/CheckKey.java" <<'JAVA'
+          import java.io.File;
+          import java.security.KeyStore;
+          import java.util.Collections;
 
-      - name: Build test APK
-        if: github.event_name == 'push'
-        run: |
-          set -o pipefail
-          gradle assembleDebug --stacktrace 2>&1 | tee build.log
-
-      - name: Show build errors
-        if: failure()
-        run: |
-          if [ -f build.log ]; then grep -nE "^e:|error:|What went wrong|FAILED" -A4 build.log | head -n 80; else echo "The build did not start. See the step that failed above."; fi
-
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
-        with: { name: StudyBuddy-test-apk, path: app/build/outputs/apk/debug/*.apk }
-
-      - name: Publish for the portal
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_ID: ${{ inputs.build_id }}
-          VERSION_NAME: ${{ inputs.version_name }}
-          NOTES: ${{ inputs.release_notes }}
-        run: |
-          [[ "$BUILD_ID" =~ ^[0-9a-f]{12}$ ]] || { echo "::error::Bad build id"; exit 1; }
-          cp app/build/outputs/apk/release/app-release.apk "$BUILD_ID.apk"
-          cp app/build/outputs/bundle/release/app-release.aab "$BUILD_ID.aab"
-          printf '%s\n' "${NOTES:-Study Buddy $VERSION_NAME}" > notes.txt
-          gh release create "sb-$BUILD_ID" "$BUILD_ID.apk" "$BUILD_ID.aab" --title "Study Buddy $VERSION_NAME" --notes-file notes.txt --latest=false
-
+          public class CheckKey {
+              static void fail(String msg) {
+                  System.out.println("::error::" + msg);
+                  System.exit(1);
+              }
+              public static void main(String[] args) {
+                  KeyStore ks = null;
+                  try {
+                      ks = KeyStore.getInstance(new File(args[0]), System.getenv("KEYSTORE_PASSWORD").toCharArray());
+                  } catch (Exception e) {
+                      fail("Cannot open the keystore. Check KEYSTORE_PASSWORD and KEYSTORE_BASE64. (" + e.getMessage() + ")");
+                  }
+                  try {
+                      String alias = System.getenv("KEY_ALIAS");
+                      if (!ks.isKeyEntry(alias)) {
+                          fail("KEY_ALIAS is wrong. The keystore has " + Collections.list(ks.aliases()).size()
+                               + " entry(ies); run keytool -list -v on it to see the names.");
+                      }
+                      if (ks.getKey(alias, System.getenv("KEY_PASSWORD").toCharArray()) == null) fail("No private key found.");
+                  } catch (Exception e) {
+                      fail("KEY_PASSWORD is wrong. For a PKCS12 keystore, use the same value as KEYSTORE_PASSWORD.");
+                  }
+                  System.out.println("Signing key is OK.");
+              }
+          }
+          JAVA
+          java "$RUNNER_TEMP/CheckKey.java" "$RUNNER_TEMP/release.jks"
